@@ -30,6 +30,30 @@ ResponseBody reply(Object? data, {int code = 200}) => ResponseBody.fromString(
     Headers.contentTypeHeader: [Headers.jsonContentType],
   },
 );
+ResponseBody gatewayFailure(int status, String code, {bool retry = false}) =>
+    ResponseBody.fromString(
+      jsonEncode({
+        'isSuccess': false,
+        'errors': [code],
+      }),
+      status,
+      headers: {
+        Headers.contentTypeHeader: [Headers.jsonContentType],
+        if (retry) 'retry-after': ['1'],
+      },
+    );
+
+Object? keyFor(RequestOptions request) {
+  final keys = request.headers.keys.where(
+    (k) => k.toLowerCase() == 'idempotency-key',
+  );
+  if (keys.isEmpty) return null;
+  expect(keys.single, 'Idempotency-Key');
+  final key = request.headers[keys.single];
+  expect(key, matches(r'^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$'));
+  return key;
+}
+
 Map<String, dynamic> report(String revision, {String status = 'Draft'}) => {
   'id': _id,
   'engineerId': _engineer,
@@ -254,8 +278,16 @@ void main() {
         Uint8List.fromList([1, 2, 3]),
       );
       final calls = <String>[];
+      final keys = <Object>[];
       final repo = repository((r, bytes) {
         calls.add('${r.method} ${r.path}');
+        final key = keyFor(r);
+        if (r.path == '$_sites/reports' || r.path.endsWith('/attachments')) {
+          expect(key, isNotNull);
+          keys.add(key!);
+        } else {
+          expect(key, isNull);
+        }
         if (r.path.endsWith('/me/engineer')) {
           return reply({'id': _engineer, 'name': 'Engineer'});
         }
@@ -300,24 +332,119 @@ void main() {
         'POST $_sites/reports/$_id/attachments',
         'POST $_sites/reports/$_id/submit',
       ]);
+      expect(keys.toSet(), hasLength(2));
       expect(await store.get(owner.scope, draft.id), isNull);
       expect(await store.photos(owner.scope, draft.id), isEmpty);
     },
   );
 
   test(
-    'gateway unreachable during read keeps request pending; ambiguous create is never repeated',
+    'unreachable read leaves unclaimed; ambiguous create replays after restart',
     () async {
       var reachable = false;
-      var creates = 0;
+      final creates = <(Object?, String)>[];
+      final calls = <String>[];
       final repo = repository((r, bytes) {
+        calls.add('${r.method} ${r.path}');
         if (r.path.endsWith('/me/engineer')) {
           return reachable
               ? reply({'id': _engineer, 'name': 'Engineer'})
               : reply(null, code: 503);
         }
+        if (r.method == 'GET') return reply(detail('R1'));
+        if (r.path.endsWith('/submit')) {
+          expect(keyFor(r), isNull);
+          expect(jsonDecode(utf8.decode(bytes)), {'revision': 'R1'});
+          return reply(report('R2', status: 'Submitted'));
+        }
+        creates.add((keyFor(r), utf8.decode(bytes)));
+        if (creates.length == 1) {
+          // The original request committed, but its response was lost.
+          throw DioException(
+            requestOptions: r,
+            type: DioExceptionType.receiveTimeout,
+          );
+        }
+        return reply(report('R1'));
+      });
+      await store.put(draft);
+      SyncQueue newQueue() =>
+          SyncQueue.withCheck(store, repo, session, () async => online);
+      final queue = newQueue();
+      await queue.run();
+      expect(creates, isEmpty);
+      expect((await store.get(owner.scope, draft.id))?.inFlight, isNull);
+      reachable = true;
+      await queue.run();
+      final pending = await store.get(owner.scope, draft.id);
+      expect(pending?.inFlight, SyncStep.create);
+      expect(pending?.attemptKey, creates.single.$1);
+      expect(pending?.blocked, isNull);
+      await expectLater(
+        store.putEditable(draft.copyWith(intent: SyncIntent.local)),
+        throwsA(isA<DeviceFailure>()),
+      );
+      await newQueue().run();
+      expect(creates, [creates.first, creates.first]);
+      expect(calls, [
+        'GET $_sites/me/engineer',
+        'GET $_sites/me/engineer',
+        'POST $_sites/reports',
+        'POST $_sites/reports',
+        'GET $_sites/reports/$_id',
+        'POST $_sites/reports/$_id/submit',
+      ]);
+      expect(await store.get(owner.scope, draft.id), isNull);
+    },
+  );
+
+  test(
+    'retry collision observes Retry-After and never changes the key',
+    () async {
+      var now = DateTime.utc(2026, 12, 17);
+      final keys = <Object?>[];
+      final repo = repository((r, _) {
+        if (r.method == 'GET') {
+          return reply({'id': _engineer, 'name': 'Engineer'});
+        }
+        keys.add(keyFor(r));
+        return keys.length == 1
+            ? gatewayFailure(409, 'SITE_REPORTS_IDEMPOTENCY_RETRY', retry: true)
+            : reply(report('R1'));
+      });
+      await store.put(draft.copyWith(intent: SyncIntent.save));
+      final queue = SyncQueue.withCheck(
+        store,
+        repo,
+        session,
+        () async => online,
+        now: () => now,
+      );
+      await queue.run();
+      now = now.add(const Duration(milliseconds: 999));
+      await queue.run();
+      expect(keys, hasLength(1));
+      now = now.add(const Duration(milliseconds: 1));
+      await queue.run();
+      expect(keys, [keys.first, keys.first]);
+      final saved = await store.get(owner.scope, draft.id);
+      expect(saved?.remoteId, _id);
+      expect(saved?.intent, SyncIntent.local);
+      expect(saved?.attemptKey, isNull);
+    },
+  );
+
+  test(
+    'different-input idempotency conflict surfaces locally and does not retry',
+    () async {
+      var creates = 0;
+      final repo = repository((r, _) {
+        if (r.method == 'GET') {
+          return reply({'id': _engineer, 'name': 'Engineer'});
+        }
         creates++;
-        return reply(null, code: 502);
+        expect(keyFor(r), isNotNull);
+        return gatewayFailure(409, 'SITE_REPORTS_IDEMPOTENCY_KEY_CONFLICT');
       });
       await store.put(draft);
       final queue = SyncQueue.withCheck(
@@ -327,12 +454,224 @@ void main() {
         () async => online,
       );
       await queue.run();
-      expect(creates, 0);
-      expect((await store.get(owner.scope, draft.id))?.blocked, isNull);
-      reachable = true;
-      await queue.run();
       await queue.run();
       expect(creates, 1);
+      expect(
+        (await store.get(owner.scope, draft.id))?.blocked,
+        FailureKind.idempotencyConflict,
+      );
+    },
+  );
+
+  test(
+    'crash recovery replays the exact upload, records receipt, checks stale revision before submit',
+    () async {
+      final remote = draft.copyWith(
+        remoteId: _id,
+        revision: 'R1',
+        intent: SyncIntent.local,
+      );
+      await store.addPhoto(
+        remote,
+        'photo-1',
+        'a.jpg',
+        'image/jpeg',
+        Uint8List.fromList([0, 10, 255]),
+      );
+      await store.addPhoto(
+        remote,
+        'photo-2',
+        'b.jpg',
+        'image/jpeg',
+        Uint8List.fromList([42]),
+      );
+      final active = remote.copyWith(intent: SyncIntent.submit);
+      // Simulate an app restart after the server accepted photo-2 and returned R2.
+      // Newer unrelated work has advanced the server report to R3.
+      const previousKey = 'eaeaeaea-eaea-4eae-8eae-eaeaeaeaeaea';
+      await store.put(
+        active.copyWith(
+          inFlight: SyncStep.photo,
+          startedAt: 0,
+          attemptKey: previousKey,
+          attemptPhotoId: 'photo-2',
+        ),
+      );
+      final calls = <String>[];
+      final repo = repository((r, bytes) {
+        calls.add('${r.method} ${r.path}');
+        if (r.method == 'GET') return reply(detail('R3'));
+        expect(r.path, '$_sites/reports/$_id/attachments');
+        expect(keyFor(r), previousKey);
+        final multipart = latin1.decode(bytes);
+        expect(multipart, contains('name="revision"\r\n\r\nR1\r\n'));
+        expect(multipart, contains('filename="b.jpg"'));
+        expect(multipart, contains('content-type: image/jpeg'));
+        expect(multipart, contains('\r\n\r\n*\r\n'));
+        return reply({'attachmentId': _photo, 'revision': 'R2'});
+      });
+      final queue = SyncQueue.withCheck(
+        store,
+        repo,
+        session,
+        () async => online,
+      );
+      await queue.run();
+      await queue.run();
+      expect(calls, [
+        'POST $_sites/reports/$_id/attachments',
+        'GET $_sites/reports/$_id',
+      ]);
+      final row = await store.get(owner.scope, draft.id);
+      expect(row?.blocked, FailureKind.conflict);
+      expect(row?.uploadedAttachmentIds, [_photo]);
+      expect(row?.revision, 'R2');
+      expect(row?.inFlight, isNull);
+      expect(
+        (await store.photos(owner.scope, draft.id)).single.photoId,
+        'photo-1',
+      );
+    },
+  );
+
+  test(
+    'lost upload response reuses the same revision and key before advancing the next photo',
+    () async {
+      final remote = draft.copyWith(
+        remoteId: _id,
+        revision: 'R1',
+        intent: SyncIntent.local,
+      );
+      await store.addPhoto(
+        remote,
+        'p1',
+        'a.jpg',
+        'image/jpeg',
+        Uint8List.fromList([124]),
+      );
+      await store.addPhoto(
+        remote,
+        'p2',
+        'b.jpg',
+        'image/jpeg',
+        Uint8List.fromList([42]),
+      );
+      await store.put(remote.copyWith(intent: SyncIntent.save));
+      final keys = <Object?>[];
+      var reads = 0;
+      final repo = repository((r, bytes) {
+        if (r.method == 'GET') return reply(detail(reads++ == 0 ? 'R1' : 'R2'));
+        final body = latin1.decode(bytes);
+        keys.add(keyFor(r));
+        if (keys.length < 3) {
+          expect(body, contains('name="revision"\r\n\r\nR1\r\n'));
+          expect(body, contains('filename="a.jpg"'));
+          expect(body, contains('\r\n\r\n|\r\n'));
+          if (keys.length == 1) return reply(null, code: 502);
+          return reply({'attachmentId': _photo, 'revision': 'R2'});
+        }
+        expect(body, contains('name="revision"\r\n\r\nR2\r\n'));
+        expect(body, contains('filename="b.jpg"'));
+        return reply({'attachmentId': _project, 'revision': 'R3'});
+      });
+      final queue = SyncQueue.withCheck(
+        store,
+        repo,
+        session,
+        () async => online,
+      );
+      await queue.run();
+      expect((await store.get(owner.scope, draft.id))?.attemptKey, keys.single);
+      await queue.run();
+      expect(keys, hasLength(3));
+      expect(keys[0], keys[1]);
+      expect(keys[1], isNot(keys[2]));
+      expect(reads, 2);
+      final row = await store.get(owner.scope, draft.id);
+      expect(row?.intent, SyncIntent.local);
+      expect(row?.uploadedAttachmentIds, [_photo, _project]);
+      expect(await store.photos(owner.scope, draft.id), isEmpty);
+    },
+  );
+
+  test(
+    'genuinely stale upload reloads but never sends a changed revision/key',
+    () async {
+      final remote = draft.copyWith(
+        remoteId: _id,
+        revision: 'R1',
+        intent: SyncIntent.local,
+      );
+      await store.addPhoto(
+        remote,
+        'p1',
+        'a.jpg',
+        'image/jpeg',
+        Uint8List.fromList([1]),
+      );
+      await store.put(remote.copyWith(intent: SyncIntent.submit));
+      final trace = <String>[];
+      final repo = repository((r, _) {
+        trace.add(r.method);
+        if (r.method == 'GET') {
+          return reply(detail(trace.length == 1 ? 'R1' : 'R2'));
+        }
+        expect(r.path, '$_sites/reports/$_id/attachments');
+        expect(keyFor(r), isNotNull);
+        return reply(null, code: 409);
+      });
+      final queue = SyncQueue.withCheck(
+        store,
+        repo,
+        session,
+        () async => online,
+      );
+      await queue.run();
+      await queue.run();
+      expect(trace, ['GET', 'POST', 'GET']);
+      final row = await store.get(owner.scope, draft.id);
+      expect(row?.blocked, FailureKind.conflict);
+      expect(row?.revision, 'R1');
+      expect(row?.uploadedAttachmentIds, isEmpty);
+      expect((await store.photos(owner.scope, draft.id)).single.photoId, 'p1');
+    },
+  );
+
+  test(
+    'repository omits the optional header when no key is supplied',
+    () async {
+      final repo = repository((r, _) {
+        expect(keyFor(r), isNull);
+        return r.path.endsWith('/attachments')
+            ? reply({'attachmentId': _photo, 'revision': 'R2'})
+            : reply(report('R1'));
+      });
+      await repo.create(owner.scope, _project, _engineer, draft.draft);
+      await repo.upload(
+        owner.scope,
+        _id,
+        'R1',
+        'a.jpg',
+        'image/jpeg',
+        Uint8List.fromList([1]),
+      );
+    },
+  );
+
+  test(
+    'legacy in-flight create has no receipt key and is never replayed',
+    () async {
+      final repo = repository(
+        (r, _) => throw StateError('Unexpected ${r.method}'),
+      );
+      await store.put(draft.copyWith(inFlight: SyncStep.create, startedAt: 0));
+      final queue = SyncQueue.withCheck(
+        store,
+        repo,
+        session,
+        () async => online,
+      );
+      await queue.run();
       expect(
         (await store.get(owner.scope, draft.id))?.blocked,
         FailureKind.uncertain,

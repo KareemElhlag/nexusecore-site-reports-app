@@ -377,6 +377,10 @@ class AppLocalizationsAr extends AppLocalizations {
       'تغيّرت النسخة على النظام. راجع التقرير على النظام قبل إعادة المحاولة. نسختك المحلية لم تُستبدل.';
 
   @override
+  String get idempotencyConflictError =>
+      'توقفت المزامنة لأن النظام وجد بيانات مختلفة لمفتاح الطلب نفسه. راجع النظام قبل تكرار العملية.';
+
+  @override
   String get invalidError =>
       'لم يقبل النظام البيانات. راجع الحقول وحاول مجددًا.';
 

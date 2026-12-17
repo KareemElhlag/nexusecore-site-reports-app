@@ -1,4 +1,4 @@
-# عقد تكامل M5
+# عقد تكامل تطبيق تقارير المواقع مع M6
 
 ## Gateway
 
@@ -9,13 +9,22 @@
 - AI: `POST /reports/ai-draft` يرسل `{text}` فقط. ملاحظات المصدر لا تدخل جسم التقرير. توضح JSON Pointers مواضع المراجعة. معالجة 402 تعطي خيار المتابعة يدويًا. لا تُحفظ Confidence flags على الخادم في M3؛ تُحفظ على هذا الجهاز مع المسودة.
 - الصور: `POST /reports/{id}/attachments` بنوع `multipart/form-data` وحقلي `revision` و`file`. يستخدم التطبيق الـ revision الجديد بعد كل رفع. `GET /reports/{id}/attachments/{attachmentId}` للمعاينة مع المصادقة؛ التطبيق لا يضع صور التقارير في كاش الصور العامة. لا يتضمن M5 عارض PDF مدمجًا.
 
+## منع التكرار في طابور المزامنة
+
+يتطلب هذا الإصدار تطبيق تحديث الباك إند **M6**. يجب أن تمرر البوابة `Idempotency-Key` و`Retry-After` من دون حذف؛ في اختبار ويب عابر للأصل أضف `Idempotency-Key` إلى ترويسات CORS المسموح بها واعرض `Retry-After` للعميل.
+
+- يرسل التطبيق ترويسة `Idempotency-Key` واحدة على `POST /api/v1/site-reports/reports` و`POST /api/v1/site-reports/reports/{id}/attachments` فقط. المفتاح UUID مستقل لكل إنشاء أو رفع، حساس لحالة الأحرف، ويحفظ في الطابور قبل أول طلب. عقد الخادم يقبل 1–128 محرف ASCII من `[A-Za-z0-9._:-]`.
+- عند انقطاع الرد أو خطأ غير حاسم، يُعاد الطلب بنفس المفتاح والحقول، وبنفس اسم الصورة ونوعها وبايتاتها والـ revision الأصلي. لا تستهلك الكتابة الفاشلة المفتاح. يرد الخادم `200` بالنتيجة والـ revision الأصليين حتى إن تقدّم التقرير، فيتم تأكيد هذه العملية محليًا من دون إعادة إنشائها أو رفعها. قبل أي تعديل تالٍ، يقرأ التطبيق التقرير بالـ GET؛ إذا تغيّرت نسخته أو حالته يوقف بقية المزامنة للمراجعة. إذا رفض الخادم الرفع لنسخة قديمة ولم يجد إيصالًا، يقرأ التطبيق التقرير ولا يغيّر نسخة الطلب تلقائيًا.
+- يقرأ التطبيق رمز الخطأ من `errors[0]`. يعني `409 SITE_REPORTS_IDEMPOTENCY_KEY_CONFLICT` أن المفتاح نفسه استُخدم بمدخلات مختلفة، فيتوقف الطلب ويظهر خطأ محلي. مع `409 SITE_REPORTS_IDEMPOTENCY_RETRY` يحترم الطابور `Retry-After: 1` ثم يعيد الطلب في دورة المزامنة التالية بالمفتاح نفسه. لا يُعاد تلقائيًا أي طلب قديم بدأ قبل التحديث ولم يكن يحمل مفتاحًا.
+
 ## FCM
 
-وحدة FCM معطلة افتراضيًا. بعد إعداد Firebase، ضع `google-services.json` في `android/app/`، وأضف `GoogleService-Info.plist` إلى target Runner داخل Xcode، ثم فعّل Push Notifications وسجّل APNs في Firebase لمعرّف التطبيق الموقّع. معرّف Android الافتراضي `com.nexusecore.nexusecore_site_reports_app` ومعرّف iOS هو `com.nexusecore.nexusecoreSiteReportsApp`. شغّل الموبايل باستخدام `--dart-define=ENABLE_FCM=true` بعد تطبيق العقد الآتي في M6. لا تضف مفاتيح APNs أو حساب خدمة Firebase إلى التطبيق أو إلى Git.
+وحدة FCM معطلة افتراضيًا. بعد إعداد Firebase، ضع `google-services.json` في `android/app/`، وأضف `GoogleService-Info.plist` إلى target Runner داخل Xcode، ثم فعّل Push Notifications وBackground Modes → Remote notifications وسجّل APNs في Firebase لمعرّف التطبيق الموقّع. معرّف Android الافتراضي `com.nexusecore.nexusecore_site_reports_app` ومعرّف iOS هو `com.nexusecore.nexusecoreSiteReportsApp`. شغّل الموبايل باستخدام `--dart-define=ENABLE_FCM=true` بعد تطبيق M6. يجب إعطاء إذن التنبيهات من داخل التطبيق. عند الترقية من النسخة السابقة، فعّل التنبيهات مرة أخرى لربطها بالحساب الحالي. لا تضف مفاتيح APNs أو حساب خدمة Firebase إلى التطبيق أو إلى Git.
 
 - `PUT /api/v1/site-reports/devices/{installationId}` مع `{ "token": "<FCM token>", "platform": "android" | "ios" }`. يرد `200` بغلاف `isSuccess: true`. استخرج المستأجر والمستخدم من JWT وحده. اربط رمز الجهاز بمستخدم واحد فقط، وحدّثه عند الدوران وسجّل وقت آخر ظهور.
 - `DELETE /api/v1/site-reports/devices/{installationId}` يلغي التسجيل للمستخدم المصادق عليه دون جسم (`204`). التطبيق يحاول الإلغاء عند الخروج ثم يحذف الرمز من الجهاز. لا يمكن ضمان وصول الإلغاء بعيدًا عن الشبكة؛ يلزم أن ينهي الخادم الرموز غير الصالحة أو القديمة.
-- جسر خلفي يُحوّل حدث اعتماد أو رفض التقرير إلى FCM للمستخدم المخوّل. ضع في `data` قيمًا نصية: `type` = `report.approved` أو `report.rejected`، و`reportId`, `tenantId`, `userId`. اكتفِ برسالة عامة على شاشة القفل مثل "تغيّرت حالة تقرير". لا تضع أسماء مشاريع أو سبب الرفض فيها. التطبيق لا يفتح الرسالة إن لم تطابق الحساب الحالي. SignalR وتغذية النظام لا يرسلان FCM وحدهما.
+- جسر خلفي يُحوّل حدث اعتماد أو رفض التقرير إلى FCM للمستخدم المخوّل. ضع في `data` قيمًا نصية: `type` = `report.approved` أو `report.rejected`، و`reportId`, `tenantId`, `userId`. أرسل `data` فقط، بلا `notification` أو `aps.alert`. يعرض التطبيق عبر `flutter_local_notifications` نصًا عامًا في الخلفية مثل "تغيّرت حالة تقرير". لا تُرسل أسماء المشاريع أو أسباب الرفض. لا يظهر التنبيه إلا عند تطابق `tenantId` و`userId` مع الحساب الذي فعّل التنبيهات. الضغط يعيد فحص الحساب ويطلب التقرير من البوابة؛ لا يفتحه إذا لم يُسمح بالوصول.
+- على iOS يحتاج اختبار الطيار إعداد إرسال APNs الصامت: `aps.content-available: 1` وترويسات `apns-push-type: background` و`apns-priority: 5`. على Android استخدم أولوية FCM عالية للتنبيه الفوري. لا يضمن نظام التشغيل وصول رسائل الخلفية، خصوصًا بعد الإغلاق الإجباري أو مع قيود البطارية، وقد يُخفي المستخدم إشعارات شاشة القفل. اختبر على أجهزة فعلية، ولا تعتمد على التنبيه بوصفه سجلًا دائمًا. SignalR وتغذية النظام لا يرسلان FCM وحدهما.
 
 ## التخزين وإصدارات الويب
 

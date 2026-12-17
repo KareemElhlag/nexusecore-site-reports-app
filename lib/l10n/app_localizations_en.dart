@@ -380,6 +380,10 @@ class AppLocalizationsEn extends AppLocalizations {
       'The server version changed. Review it before trying again. Your local copy was not replaced.';
 
   @override
+  String get idempotencyConflictError =>
+      'Sync stopped because the server found different data for the same request key. Check the server before repeating this operation.';
+
+  @override
   String get invalidError =>
       'The server did not accept these values. Check the fields and try again.';
 

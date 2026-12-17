@@ -30,6 +30,11 @@ abstract class LocalDraft with _$LocalDraft {
     @Default(SyncIntent.local) SyncIntent intent,
     SyncStep? inFlight,
     int? startedAt,
+    // Omit empty new fields so existing serialized queue snapshots still match CAS.
+    @JsonKey(includeIfNull: false) String? attemptKey,
+    @JsonKey(includeIfNull: false) String? attemptPhotoId,
+    @JsonKey(includeIfNull: false) int? retryNotBefore,
+    @JsonKey(includeIfNull: false) bool? verifyRevision,
     FailureKind? blocked,
     @Default(false) bool delivered,
     required int updated,

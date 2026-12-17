@@ -21,6 +21,7 @@ enum FailureKind {
   forbidden,
   missing,
   conflict,
+  idempotencyConflict,
   invalid,
   credits,
   service,
@@ -34,8 +35,10 @@ sealed class Failure implements Exception {
 }
 
 final class ApiFailure extends Failure {
-  const ApiFailure(super.kind, {this.status});
+  const ApiFailure(super.kind, {this.status, this.code, this.retryAfter});
   final int? status;
+  final String? code;
+  final Duration? retryAfter;
 }
 
 final class DeviceFailure extends Failure {
@@ -61,7 +64,22 @@ Failure failureOf(Object error) {
       null => FailureKind.uncertain,
       _ => FailureKind.service,
     };
-    return ApiFailure(kind, status: status);
+    final data = error.response?.data;
+    final errors = data is Map ? data['errors'] : null;
+    final code = errors is List && errors.isNotEmpty && errors.first is String
+        ? errors.first as String
+        : null;
+    final seconds = int.tryParse(
+      error.response?.headers.value('retry-after') ?? '',
+    );
+    return ApiFailure(
+      kind,
+      status: status,
+      code: code,
+      retryAfter: seconds != null && seconds > 0
+          ? Duration(seconds: seconds)
+          : null,
+    );
   }
   return const ApiFailure(FailureKind.service);
 }

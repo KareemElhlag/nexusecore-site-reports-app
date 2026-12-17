@@ -38,6 +38,7 @@ abstract class ReportsApi {
   @POST('$_base/reports')
   Future<GatewayEnvelope> create(
     @Extras() Map<String, dynamic> extra,
+    @Header('Idempotency-Key') String? idempotencyKey,
     @Body() Map<String, dynamic> body,
   );
 
@@ -72,6 +73,7 @@ abstract class ReportsApi {
   @POST('$_base/reports/{id}/attachments')
   Future<GatewayEnvelope> upload(
     @Extras() Map<String, dynamic> extra,
+    @Header('Idempotency-Key') String? idempotencyKey,
     @Path() String id,
     @Part(name: 'revision') String revision,
     @Part(name: 'file') MultipartFile file,

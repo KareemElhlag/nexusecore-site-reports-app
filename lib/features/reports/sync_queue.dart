@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:injectable/injectable.dart';
+import 'package:uuid/uuid.dart';
 import '../../core/network/result.dart';
 import '../auth/session_store.dart';
 import 'draft_store.dart';
@@ -18,10 +19,19 @@ typedef QueueEvent = ({
 @lazySingleton
 class SyncQueue {
   SyncQueue(this._store, this._reports, this._session, this._connectivity)
-    : _check = null;
-  SyncQueue.withCheck(this._store, this._reports, this._session, this._check)
-    : _connectivity = Connectivity();
+    : _check = null,
+      _now = DateTime.now;
+  SyncQueue.withCheck(
+    this._store,
+    this._reports,
+    this._session,
+    this._check, {
+    DateTime Function()? now,
+  }) : _connectivity = Connectivity(),
+       _now = now ?? DateTime.now;
   final Future<bool> Function()? _check;
+  final DateTime Function() _now;
+  int get _time => _now().millisecondsSinceEpoch;
 
   final DraftStore _store;
   final ReportsRepository _reports;
@@ -91,74 +101,70 @@ class SyncQueue {
   Future<bool> _process(LocalDraft start) async {
     var row = start;
     if (row.inFlight != null) {
-      // A different tab may still own this request. Each request is bounded;
-      // after this window the marker is eligible for crash recovery.
-      if (row.startedAt != null &&
-          DateTime.now().millisecondsSinceEpoch - row.startedAt! < 180000) {
+      // After a crash, wait for the previous tab's bounded request. A caught
+      // error releases the claim immediately or records a Retry-After deadline.
+      if ((row.startedAt != null && _time - row.startedAt! < 180000) ||
+          (row.retryNotBefore != null && _time < row.retryNotBefore!)) {
         return true;
       }
-      return _recover(row);
+      if (!_keyed(row.inFlight!)) return _recover(row);
+      if (row.attemptKey == null) {
+        // A pre-M6 request may have committed without a key. It cannot be replayed.
+        return _store.claim(row, row.copyWith(blocked: FailureKind.uncertain));
+      }
     }
     if (!row.ready) {
-      await _store.put(row.copyWith(blocked: FailureKind.invalid));
-      return true;
+      return _store.claim(row, row.copyWith(blocked: FailureKind.invalid));
     }
     try {
       await _session.forRequest(scope: row.scope);
     } catch (_) {
       return false;
-    } // No report request was issued.
-    // Connectivity APIs indicate link type, not gateway reachability. A read-only
-    // check keeps queued drafts pending on a captive portal or unreachable gateway.
-    if (!row.delivered) {
-      try {
-        if (row.remoteId == null) {
+    }
+    // Check gateway reachability and ownership for fresh work. An in-flight
+    // replay must bypass this check: its original revision can now be stale.
+    if (!row.delivered && row.inFlight == null && row.verifyRevision != true) {
+      if (row.remoteId == null) {
+        try {
           final engineer = await _reports.engineer(row.scope);
           if (engineer.id != row.engineerId) {
-            await _store.claim(
+            return _store.claim(
               row,
               row.copyWith(blocked: FailureKind.conflict),
             );
-            return true;
           }
-        } else {
-          final current = (await _reports.get(row.scope, row.remoteId!)).report;
-          if (current.revision != row.revision ||
-              current.status != ReportStatus.draft) {
-            await _store.claim(
-              row,
-              row.copyWith(blocked: FailureKind.conflict),
-            );
-            return true;
-          }
+        } catch (e) {
+          return _handleReadFailure(row, e);
         }
-      } catch (e) {
-        final f = failureOf(e);
-        if ([FailureKind.missing, FailureKind.forbidden].contains(f.kind)) {
-          await _store.claim(row, row.copyWith(blocked: f.kind));
-          return true;
-        }
-        return false;
+      } else {
+        final next = await _verifyCurrent(row);
+        if (next == null) return false;
+        row = next;
       }
+      if (row.blocked != null) return true;
     }
 
     while (_active && _session.current?.scope == row.scope) {
       final photos = await _store.photos(row.scope, row.id);
-      final step = row.remoteId == null
-          ? SyncStep.create
-          : row.dirty
-          ? SyncStep.update
-          : photos.isNotEmpty
-          ? SyncStep.photo
-          : row.intent == SyncIntent.submit && !row.delivered
-          ? SyncStep.submit
-          : null;
+      final step =
+          row.inFlight ??
+          (row.remoteId == null
+              ? SyncStep.create
+              : row.dirty
+              ? SyncStep.update
+              : photos.isNotEmpty
+              ? SyncStep.photo
+              : row.intent == SyncIntent.submit && !row.delivered
+              ? SyncStep.submit
+              : null);
       if (step == null) {
-        // A completed server save can retain the local copy until submit; nothing is sent twice.
         if (row.intent == SyncIntent.submit) {
-          await _store.remove(row.scope, row.id);
-        } else {
-          await _store.put(row.copyWith(intent: SyncIntent.local));
+          if (!await _store.remove(row)) return true;
+        } else if (!await _store.claim(
+          row,
+          row.copyWith(intent: SyncIntent.local, verifyRevision: null),
+        )) {
+          return true;
         }
         completed.add((
           scope: row.scope,
@@ -168,11 +174,39 @@ class SyncQueue {
         ));
         return true;
       }
+      if (row.verifyRevision == true && row.inFlight == null) {
+        final next = await _verifyCurrent(row);
+        if (next == null) return false;
+        if (next.blocked != null) return true;
+        row = next;
+      }
+      final replay = row.inFlight != null;
+      final photo = step == SyncStep.photo
+          ? (replay
+                ? photos
+                      .where((p) => p.photoId == row.attemptPhotoId)
+                      .firstOrNull
+                : photos.firstOrNull)
+          : null;
+      if (step == SyncStep.photo && photo == null) {
+        // Never substitute another photo/bytes under a durable key.
+        return _store.claim(row, row.copyWith(blocked: FailureKind.storage));
+      }
       final marked = row.copyWith(
         inFlight: step,
-        startedAt: DateTime.now().millisecondsSinceEpoch,
+        startedAt: _time,
+        attemptKey: _keyed(step) ? row.attemptKey ?? const Uuid().v4() : null,
+        attemptPhotoId: photo?.photoId,
+        retryNotBefore: null,
       );
       if (!await _store.claim(row, marked)) return true;
+      final confirmed = marked.copyWith(
+        inFlight: null,
+        startedAt: null,
+        attemptKey: null,
+        attemptPhotoId: null,
+        verifyRevision: replay ? true : null,
+      );
       try {
         switch (step) {
           case SyncStep.create:
@@ -181,15 +215,14 @@ class SyncQueue {
               row.projectId!,
               row.engineerId!,
               row.draft,
+              idempotencyKey: marked.attemptKey,
             );
-            row = marked.copyWith(
+            row = confirmed.copyWith(
               remoteId: posted.id,
               revision: posted.revision,
               dirty: false,
-              inFlight: null,
-              startedAt: null,
             );
-            await _store.put(row);
+            if (!await _store.claim(marked, row)) return true;
           case SyncStep.update:
             final posted = await _reports.update(
               row.scope,
@@ -197,87 +230,156 @@ class SyncQueue {
               row.revision!,
               row.draft,
             );
-            row = marked.copyWith(
-              revision: posted.revision,
-              dirty: false,
-              inFlight: null,
-              startedAt: null,
-            );
-            await _store.put(row);
+            row = confirmed.copyWith(revision: posted.revision, dirty: false);
+            if (!await _store.claim(marked, row)) return true;
           case SyncStep.photo:
-            final photo = photos.first;
             final receipt = await _reports.upload(
               row.scope,
               row.remoteId!,
               row.revision!,
-              photo.name,
+              photo!.name,
               photo.mime,
               photo.bytes,
+              idempotencyKey: marked.attemptKey,
             );
-            row = marked.copyWith(
+            row = confirmed.copyWith(
               revision: receipt.revision,
-              inFlight: null,
-              startedAt: null,
               uploadedAttachmentIds: [
                 ...row.uploadedAttachmentIds,
                 receipt.attachmentId,
               ],
             );
-            await _store.confirmPhoto(row, photo.photoId);
+            if (!await _store.confirmPhoto(marked, row, photo.photoId)) {
+              return true;
+            }
           case SyncStep.submit:
             final posted = await _reports.submit(
               row.scope,
               row.remoteId!,
               row.revision!,
             );
-            row = marked.copyWith(
+            row = confirmed.copyWith(
               revision: posted.revision,
               delivered: true,
-              inFlight: null,
-              startedAt: null,
             );
-            await _store.put(row);
+            if (!await _store.claim(marked, row)) return true;
         }
       } catch (e) {
         final f = failureOf(e);
-        // These responses reject the write before it commits. Dropped/5xx responses do not prove that.
+        if (_keyed(step)) return _retryKeyed(marked, f, replay: replay);
         if (f.kind == FailureKind.offline ||
             f is ApiFailure && f.status == 429) {
-          await _store.put(marked.copyWith(inFlight: null, startedAt: null));
+          await _store.claim(marked, confirmed);
           return false;
         }
-        if ([
-              FailureKind.auth,
-              FailureKind.forbidden,
-              FailureKind.missing,
-              FailureKind.conflict,
-              FailureKind.invalid,
-            ].contains(f.kind) &&
-            (f is ApiFailure &&
-                (f.status != null || f.kind == FailureKind.auth))) {
-          await _store.put(
-            marked.copyWith(inFlight: null, startedAt: null, blocked: f.kind),
-          );
-          return true;
+        if (_rejected(f)) {
+          return _store.claim(marked, confirmed.copyWith(blocked: f.kind));
         }
-        // Leave the write-ahead checkpoint. A different transport error cannot prove a write failed.
         return _recover(marked);
       }
     }
     return false;
   }
 
-  Future<bool> _recover(LocalDraft row) async {
-    // POST create and upload have no idempotency key. Without a receipt never try them again blindly.
-    if (row.inFlight == SyncStep.create || row.inFlight == SyncStep.photo) {
-      await _store.put(row.copyWith(blocked: FailureKind.uncertain));
-      return true;
+  static bool _keyed(SyncStep step) =>
+      step == SyncStep.create || step == SyncStep.photo;
+
+  static bool _rejected(Failure f) =>
+      f is ApiFailure &&
+      switch (f.kind) {
+        FailureKind.auth => true,
+        FailureKind.forbidden ||
+        FailureKind.missing ||
+        FailureKind.conflict ||
+        FailureKind.invalid => f.status != null,
+        _ => false,
+      };
+
+  Future<bool> _retryKeyed(
+    LocalDraft marked,
+    Failure f, {
+    required bool replay,
+  }) async {
+    final waiting = marked.copyWith(startedAt: null);
+    if (f is ApiFailure && f.status == 409) {
+      if (f.code == 'SITE_REPORTS_IDEMPOTENCY_KEY_CONFLICT') {
+        return _store.claim(
+          marked,
+          waiting.copyWith(blocked: FailureKind.idempotencyConflict),
+        );
+      }
+      if (f.code == 'SITE_REPORTS_IDEMPOTENCY_RETRY') {
+        final delay = f.retryAfter ?? const Duration(seconds: 1);
+        await _store.claim(
+          marked,
+          waiting.copyWith(retryNotBefore: _time + delay.inMilliseconds),
+        );
+        return false;
+      }
+      // No receipt was found and this attachment write was rejected. Read the
+      // current report, but don't rebase the upload or overwrite newer edits.
+      if (marked.inFlight == SyncStep.photo) {
+        try {
+          await _reports.get(marked.scope, marked.remoteId!);
+        } catch (e) {
+          if (await _handleReadFailure(marked, e)) return true;
+          await _store.claim(marked, waiting);
+          return false;
+        }
+      }
     }
+    if (_rejected(f)) {
+      final stopped = replay
+          ? waiting
+          : waiting.copyWith(
+              inFlight: null,
+              attemptKey: null,
+              attemptPhotoId: null,
+            );
+      return _store.claim(marked, stopped.copyWith(blocked: f.kind));
+    }
+    // Timeout, ambiguous/malformed response, 5xx or rate limit. Freeze the
+    // original input in the queue; the next run sends the same key and input.
+    await _store.claim(marked, waiting);
+    return false;
+  }
+
+  Future<LocalDraft?> _verifyCurrent(LocalDraft row) async {
+    try {
+      final current = (await _reports.get(row.scope, row.remoteId!)).report;
+      final next = row.copyWith(
+        verifyRevision: null,
+        blocked:
+            current.revision != row.revision ||
+                current.status != ReportStatus.draft
+            ? FailureKind.conflict
+            : null,
+      );
+      if (next != row && !await _store.claim(row, next)) return null;
+      return next;
+    } catch (e) {
+      if (await _handleReadFailure(row, e)) {
+        return row.copyWith(blocked: failureOf(e).kind);
+      }
+      return null;
+    }
+  }
+
+  Future<bool> _handleReadFailure(LocalDraft row, Object error) async {
+    final f = failureOf(error);
+    if (f.kind == FailureKind.missing || f.kind == FailureKind.forbidden) {
+      return _store.claim(row, row.copyWith(blocked: f.kind));
+    }
+    return false;
+  }
+
+  Future<bool> _recover(LocalDraft row) async {
     try {
       final remote = (await _reports.get(row.scope, row.remoteId!)).report;
       if (row.inFlight == SyncStep.submit &&
           remote.status != ReportStatus.draft) {
-        await _store.put(
+        return _store.claim(
+          row,
           row.copyWith(
             revision: remote.revision,
             delivered: true,
@@ -285,16 +387,13 @@ class SyncQueue {
             startedAt: null,
           ),
         );
-        return true;
       }
       if (remote.status == ReportStatus.draft &&
           remote.revision == row.revision) {
-        // Revision guard makes a second update/submit safe even if the original is still running.
-        await _store.put(row.copyWith(inFlight: null, startedAt: null));
-        return true;
+        // The revision guard prevents repeating an already committed update/submit.
+        return _store.claim(row, row.copyWith(inFlight: null, startedAt: null));
       }
-      await _store.put(row.copyWith(blocked: FailureKind.conflict));
-      return true;
+      return _store.claim(row, row.copyWith(blocked: FailureKind.conflict));
     } catch (_) {
       return false;
     }

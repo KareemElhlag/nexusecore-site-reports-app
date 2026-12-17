@@ -6,6 +6,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:injectable/injectable.dart';
 import '../../core/network/config.dart';
 import '../../core/network/result.dart';
+import '../push/push_audience.dart';
 import 'auth_api.dart';
 import 'auth_models.dart';
 import 'auth_web_stub.dart' if (dart.library.js_interop) 'auth_web.dart';
@@ -44,6 +45,9 @@ class SessionStore {
   }
 
   Future<void> _set(Session value) async {
+    if (mobilePushAvailable && !samePushAccount(current, value)) {
+      await clearPushGrant();
+    }
     await _storage.write(key: _key, value: jsonEncode(value.toJson()));
     current = value;
     changes.add(value);
@@ -142,7 +146,11 @@ class SessionStore {
   Future<void> _clear() async {
     current = null;
     changes.add(null);
-    await _storage.delete(key: _key);
+    try {
+      if (mobilePushAvailable) await clearPushGrant();
+    } finally {
+      await _storage.delete(key: _key);
+    }
   }
 }
 

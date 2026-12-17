@@ -5,6 +5,12 @@ const _configured = String.fromEnvironment('API_BASE_URL');
 const fcmEnabled = bool.fromEnvironment('ENABLE_FCM');
 const gatewayDevelopment = bool.fromEnvironment('ALLOW_DEV_HTTP');
 
+bool get mobilePushAvailable =>
+    fcmEnabled &&
+    !kIsWeb &&
+    (defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS);
+
 String get gateway {
   if (_configured == '/' && kIsWeb) return Uri.base.origin;
   if (_configured.isNotEmpty) {

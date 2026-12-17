@@ -39,6 +39,31 @@ class DraftStore {
           updated: draft.updated,
         ),
       );
+  // Another tab may have queued this row since the editor last loaded it.
+  Future<void> putEditable(LocalDraft draft) async {
+    final count = await _db.customUpdate(
+      r"""INSERT INTO local_draft_rows (scope, local_id, payload, updated)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (scope, local_id) DO UPDATE
+         SET payload = excluded.payload, updated = excluded.updated
+         WHERE COALESCE(json_extract(local_draft_rows.payload, '$.intent'), 'local') = 'local'""",
+      variables: [
+        Variable(draft.scope),
+        Variable(draft.id),
+        Variable(jsonEncode(draft.toJson())),
+        Variable(draft.updated),
+      ],
+      updates: {_db.localDraftRows},
+    );
+    if (count != 1) throw const DeviceFailure(FailureKind.conflict);
+  }
+
+  Future<void> _requireEditable(String scope, String id) async {
+    if ((await get(scope, id))?.queued == true) {
+      throw const DeviceFailure(FailureKind.conflict);
+    }
+  }
+
   // Atomically claim an unchanged queued snapshot. Another browser tab cannot send the same step.
   Future<bool> claim(LocalDraft expected, LocalDraft marked) async {
     final count =
@@ -56,13 +81,17 @@ class DraftStore {
     return count == 1;
   }
 
-  Future<void> remove(String scope, String id) => _db.transaction(() async {
+  Future<bool> remove(LocalDraft expected) => _db.transaction(() async {
+    final scope = expected.scope;
+    final id = expected.id;
+    if (await get(scope, id) != expected) return false;
     await (_db.delete(
       _db.localPhotoRows,
     )..where((r) => r.scope.equals(scope) & r.localId.equals(id))).go();
     await (_db.delete(
       _db.localDraftRows,
     )..where((r) => r.scope.equals(scope) & r.localId.equals(id))).go();
+    return true;
   });
   Future<List<StoredPhoto>> photos(String scope, String id) =>
       (_db.select(_db.localPhotoRows)
@@ -76,6 +105,7 @@ class DraftStore {
     String mime,
     Uint8List bytes,
   ) => _db.transaction(() async {
+    await _requireEditable(value.scope, value.id);
     final existing = await photos(value.scope, value.id);
     if (existing.length >= 10 ||
         existing.length + value.uploadedAttachmentIds.length >= 50) {
@@ -95,7 +125,13 @@ class DraftStore {
         );
     await put(value);
   });
-  Future<void> clearPhoto(String scope, String id, String photoId) =>
+  Future<void> clearEditablePhoto(String scope, String id, String photoId) =>
+      _db.transaction(() async {
+        await _requireEditable(scope, id);
+        await _clearPhoto(scope, id, photoId);
+      });
+
+  Future<void> _clearPhoto(String scope, String id, String photoId) =>
       (_db.delete(_db.localPhotoRows)..where(
             (r) =>
                 r.scope.equals(scope) &
@@ -103,11 +139,15 @@ class DraftStore {
                 r.photoId.equals(photoId),
           ))
           .go();
-  Future<void> confirmPhoto(LocalDraft value, String photoId) =>
-      _db.transaction(() async {
-        await clearPhoto(value.scope, value.id, photoId);
-        await put(value);
-      });
+  Future<bool> confirmPhoto(
+    LocalDraft marked,
+    LocalDraft value,
+    String photoId,
+  ) => _db.transaction(() async {
+    if (!await claim(marked, value)) return false;
+    await _clearPhoto(value.scope, value.id, photoId);
+    return true;
+  });
   Future<void> cache(String scope, String key, Object? value) => _db
       .into(_db.lookupRows)
       .insertOnConflictUpdate(

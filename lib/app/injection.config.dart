@@ -64,18 +64,19 @@ extension GetItInjectableX on _i174.GetIt {
     gh.lazySingleton<_i256.AuthCubit>(
       () => _i256.AuthCubit(gh<_i95.SessionStore>()),
     );
+    gh.lazySingleton<_i526.PushService>(
+      () => _i526.PushService(
+        gh<_i95.SessionStore>(),
+        gh<_i460.SharedPreferences>(),
+        gh<_i513.ReportsRepository>(),
+      ),
+    );
     gh.lazySingleton<_i300.SyncQueue>(
       () => _i300.SyncQueue(
         gh<_i431.DraftStore>(),
         gh<_i513.ReportsRepository>(),
         gh<_i95.SessionStore>(),
         gh<_i895.Connectivity>(),
-      ),
-    );
-    gh.lazySingleton<_i526.PushService>(
-      () => _i526.PushService(
-        gh<_i95.SessionStore>(),
-        gh<_i460.SharedPreferences>(),
       ),
     );
     return this;

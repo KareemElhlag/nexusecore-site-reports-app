@@ -806,6 +806,12 @@ abstract class AppLocalizations {
   /// **'The server version changed. Review it before trying again. Your local copy was not replaced.'**
   String get conflictError;
 
+  /// No description provided for @idempotencyConflictError.
+  ///
+  /// In en, this message translates to:
+  /// **'Sync stopped because the server found different data for the same request key. Check the server before repeating this operation.'**
+  String get idempotencyConflictError;
+
   /// No description provided for @invalidError.
   ///
   /// In en, this message translates to:

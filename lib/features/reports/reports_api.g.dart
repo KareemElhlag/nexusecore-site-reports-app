@@ -151,12 +151,15 @@ class _ReportsApi implements ReportsApi {
   @override
   Future<GatewayEnvelope> create(
     Map<String, dynamic> extra,
+    String? idempotencyKey,
     Map<String, dynamic> body,
   ) async {
     final _extra = <String, dynamic>{};
     _extra.addAll(extra);
     final queryParameters = <String, dynamic>{};
-    final _headers = <String, dynamic>{};
+    queryParameters.removeWhere((k, v) => v == null);
+    final _headers = <String, dynamic>{r'Idempotency-Key': idempotencyKey};
+    _headers.removeWhere((k, v) => v == null);
     final _data = <String, dynamic>{};
     _data.addAll(body);
     final _options = _setStreamType<GatewayEnvelope>(
@@ -313,6 +316,7 @@ class _ReportsApi implements ReportsApi {
   @override
   Future<GatewayEnvelope> upload(
     Map<String, dynamic> extra,
+    String? idempotencyKey,
     String id,
     String revision,
     MultipartFile file,
@@ -320,7 +324,9 @@ class _ReportsApi implements ReportsApi {
     final _extra = <String, dynamic>{};
     _extra.addAll(extra);
     final queryParameters = <String, dynamic>{};
-    final _headers = <String, dynamic>{};
+    queryParameters.removeWhere((k, v) => v == null);
+    final _headers = <String, dynamic>{r'Idempotency-Key': idempotencyKey};
+    _headers.removeWhere((k, v) => v == null);
     final _data = FormData();
     _data.fields.add(MapEntry('revision', revision));
     _data.files.add(MapEntry('file', file));

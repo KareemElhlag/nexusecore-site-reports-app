@@ -96,7 +96,7 @@ class DraftCubit extends Cubit<DraftState> {
         updated: DateTime.now().millisecondsSinceEpoch,
       );
       if (!local.queued) {
-        await _store.put(local);
+        await _store.putEditable(local);
       }
       final photos = await _store.photos(scope, id);
       _show(
@@ -245,7 +245,7 @@ class DraftCubit extends Cubit<DraftState> {
       edit((r) => r.copyWith(draft: transform(r.draft), dirty: true));
 
   Future<bool> _persist(LocalDraft snapshot) async {
-    final next = _writes.then((_) => _store.put(snapshot));
+    final next = _writes.then((_) => _store.putEditable(snapshot));
     _writes = next.then<void>((_) {}, onError: (Object _) {});
     try {
       await next;
@@ -352,7 +352,7 @@ class DraftCubit extends Cubit<DraftState> {
     final current = view;
     if (current == null || current.local.queued || _working) return;
     try {
-      await _store.clearPhoto(scope, id, photoId);
+      await _store.clearEditablePhoto(scope, id, photoId);
       _show((view ?? current).copyWith(photos: await _store.photos(scope, id)));
     } catch (_) {
       _show((view ?? current).copyWith(storageError: true));
@@ -424,8 +424,7 @@ class DraftCubit extends Cubit<DraftState> {
     }
     try {
       await _writes;
-      await _store.remove(scope, id);
-      return true;
+      return await _store.remove(current.local);
     } catch (_) {
       _show((view ?? current).copyWith(storageError: true));
       return false;

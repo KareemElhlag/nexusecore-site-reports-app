@@ -19,6 +19,7 @@ String failureLabel(BuildContext c, FailureKind kind) => switch (kind) {
   FailureKind.forbidden => c.l.forbiddenError,
   FailureKind.missing => c.l.missingError,
   FailureKind.conflict => c.l.conflictError,
+  FailureKind.idempotencyConflict => c.l.idempotencyConflictError,
   FailureKind.invalid => c.l.invalidError,
   FailureKind.credits => c.l.creditsError,
   FailureKind.service => c.l.serviceError,

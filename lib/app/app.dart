@@ -137,6 +137,7 @@ class _SiteReportsAppState extends State<SiteReportsApp>
       );
     });
     pushSub = push.events.stream.listen((event) {
+      if (session.current?.scope != event.scope) return;
       if (event.open) {
         router.push('/report/${event.reportId}');
         return;
@@ -149,7 +150,7 @@ class _SiteReportsAppState extends State<SiteReportsApp>
           content: Text(l.reportChanged),
           action: SnackBarAction(
             label: l.openReport,
-            onPressed: () => router.push('/report/${event.reportId}'),
+            onPressed: () => unawaited(push.openTap(event.payload)),
           ),
         ),
       );

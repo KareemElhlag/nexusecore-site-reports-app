@@ -118,6 +118,7 @@
   "forbiddenError": "This account does not have the required permission.",
   "missingError": "This item is unavailable.",
   "conflictError": "The server version changed. Review it before trying again. Your local copy was not replaced.",
+  "idempotencyConflictError": "Sync stopped because the server found different data for the same request key. Check the server before repeating this operation.",
   "invalidError": "The server did not accept these values. Check the fields and try again.",
   "creditsError": "Not enough AI credits. You can complete the report manually.",
   "serviceError": "The service is unavailable. Try again later.",

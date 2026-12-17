@@ -60,9 +60,10 @@ class ReportsRepository {
     String s,
     String projectId,
     String engineerId,
-    DraftInput draft,
-  ) async => unwrap(
-    await api.create(scopeExtra(s), {
+    DraftInput draft, {
+    String? idempotencyKey,
+  }) async => unwrap(
+    await api.create(scopeExtra(s), idempotencyKey, {
       'projectId': projectId,
       'engineerId': engineerId,
       'draft': draft.wireJson(),
@@ -89,10 +90,12 @@ class ReportsRepository {
     String revision,
     String name,
     String mime,
-    Uint8List bytes,
-  ) async => unwrap(
+    Uint8List bytes, {
+    String? idempotencyKey,
+  }) async => unwrap(
     await api.upload(
       scopeExtra(s),
+      idempotencyKey,
       id,
       revision,
       MultipartFile.fromBytes(
