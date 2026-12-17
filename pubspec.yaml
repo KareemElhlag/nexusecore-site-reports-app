@@ -1,0 +1,48 @@
+name: nexusecore_site_reports_app
+description: Arabic-first daily site reports for NexuseCore engineers.
+publish_to: none
+version: 0.1.0+1
+environment:
+  sdk: '>=3.12.0 <4.0.0'
+  flutter: '>=3.44.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  intl: any
+  cupertino_icons: ^1.0.8
+  flutter_bloc: ^9.1.1
+  get_it: ^9.2.0
+  injectable: ^2.7.1
+  dio: ^5.9.0
+  retrofit: ^4.9.2
+  freezed_annotation: ^3.1.0
+  json_annotation: ^4.12.0
+  go_router: ^17.0.0
+  firebase_core: ^4.2.1
+  firebase_messaging: ^16.0.4
+  cached_network_image: ^3.4.1
+  shared_preferences: ^2.5.3
+  flutter_secure_storage: ^10.0.0
+  drift: ^2.29.0
+  drift_flutter: ^0.3.0
+  connectivity_plus: ^7.0.0
+  image_picker: ^1.2.1
+  speech_to_text: ^7.3.0
+  uuid: ^4.5.2
+  crypto: ^3.0.7
+  web: ^1.1.1
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+  build_runner: ^2.10.4
+  injectable_generator: ^2.9.1
+  retrofit_generator: ^10.2.0
+  freezed: ^3.2.3
+  json_serializable: ^6.11.2
+  drift_dev: ^2.29.0
+flutter:
+  uses-material-design: true
+  generate: true
